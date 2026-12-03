@@ -13,6 +13,7 @@ public partial class MainWindow : Window
 {
     private bool _reallyClosing;
     private readonly SensorPump _pump = new();
+    private readonly AvellSucks.UI.Services.OnScreenGate _gate;
     private readonly DashboardView _dashboard;
     // Resource keys for the active tab's top-bar title/subtitle, so a live
     // language change can re-localize the header for whatever tab is showing.
@@ -43,7 +44,10 @@ public partial class MainWindow : Window
 
         // One sensor pump, shared by the views that need telemetry (Dashboard,
         // Fan). It opens its ring-0 monitor off-thread on the first Start().
-        _dashboard = new DashboardView(_pump);
+        // The on-screen gate lets the dashboard skip display-only work while the
+        // window is hidden/minimized or the session is locked/disconnected.
+        _gate = new AvellSucks.UI.Services.OnScreenGate(this);
+        _dashboard = new DashboardView(_pump, _gate);
 
         // Keep the on-screen placement fix: CenterScreen produced Top/Left=NaN
         // under the RDP session, parking the window off-screen.
@@ -141,6 +145,7 @@ public partial class MainWindow : Window
             return;
         }
         Tray.Dispose();
+        _gate.Dispose();
         _pump.Dispose();
         base.OnClosing(e);
     }

@@ -13,6 +13,9 @@ namespace AvellSucks.UI.Views;
 public partial class DashboardView : UserControl
 {
     private readonly SensorPump _pump;
+    private readonly OnScreenGate _gate;
+    private bool _gateHooked;
+    private Telemetry? _lastTelemetry; // latest sample, applied on return to screen
     private readonly IFanService _fan = HardwareServices.CreateFanService();
     private readonly NetworkMeter _net = new();
     private readonly DiskMeter _disk = new();
@@ -37,9 +40,10 @@ public partial class DashboardView : UserControl
 
     // The pump is owned and disposed by MainWindow and shared with the Fan view;
     // this view only subscribes/unsubscribes around its own visibility.
-    public DashboardView(SensorPump pump)
+    public DashboardView(SensorPump pump, OnScreenGate gate)
     {
         _pump = pump;
+        _gate = gate;
         InitializeComponent();
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
@@ -48,6 +52,7 @@ public partial class DashboardView : UserControl
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
         _pump.Tick += OnTelemetry;
+        if (!_gateHooked) { _gate.Changed += OnScreenChanged; _gateHooked = true; }
 
         // Re-read the active fan profile on EVERY visit: the Fan tab may have
         // changed the mode (or the OEM app / Fn key did) while this view was off
@@ -73,10 +78,46 @@ public partial class DashboardView : UserControl
     {
         // Stop receiving ticks while off-screen; the window owns disposal.
         _pump.Tick -= OnTelemetry;
+        if (_gateHooked) { _gate.Changed -= OnScreenChanged; _gateHooked = false; }
+    }
+
+    // Window left / returned to the screen while this tab is current.
+    private void OnScreenChanged(bool on)
+    {
+        CpuGauge.SetOnScreen(on);
+        GpuGauge.SetOnScreen(on);
+        if (!on) return;
+
+        // Back on screen: show current values before the next frame. The network
+        // meter is re-primed so the next tick restarts the count and the one after
+        // shows a fresh 1 s rate, never the average over the whole hidden period
+        // (the last rate stays shown until then).
+        _net.Reset();
+        UpdateSensorNotice(_pump.SensorsAvailable);
+        if (_lastTelemetry is not null) ApplyTelemetry(_lastTelemetry);
+        CpuTrend.InvalidateVisual();
+        GpuTrend.InvalidateVisual();
+        // Fan mode may have changed (Fn key / OEM app) and disks moved while hidden.
+        _ = RefreshCoolingAsync();
+        _ = SampleDiskAsync();
     }
 
     private async void OnTelemetry(Telemetry? t)
     {
+        // Nobody can see the window (tray, minimized, locked, RDP disconnected):
+        // keep the 60 s trend history exactly as it would be, skip everything that
+        // only paints. OnScreenChanged(true) catches the view up in one go.
+        if (!_gate.IsOnScreen)
+        {
+            if (t is not null)
+            {
+                _lastTelemetry = t;
+                CpuTrend.PushSample(t.CpuLoadTotal, t.CpuTempC, invalidate: false);
+                GpuTrend.PushSample(t.GpuLoad, t.GpuTempC, invalidate: false);
+            }
+            return;
+        }
+
         // Reflect real sensor availability every tick (the monitor opens async, so
         // this can only be judged once ticks are flowing). Shown only when the
         // backend genuinely failed to open — a transient null sample with the
@@ -96,7 +137,19 @@ public partial class DashboardView : UserControl
         if (_tick % CoolEveryTicks == 0) await RefreshCoolingAsync();
 
         if (t is null) return;
+        _lastTelemetry = t;
 
+        // ---- 60 s trend: feed the same 1 Hz sample to the per-processor charts ----
+        CpuTrend.PushSample(t.CpuLoadTotal, t.CpuTempC);
+        GpuTrend.PushSample(t.GpuLoad, t.GpuTempC);
+
+        ApplyTelemetry(t);
+    }
+
+    // Everything the dashboard paints from one telemetry sample (no trend push, so
+    // re-applying the cached sample on return to screen never duplicates history).
+    private void ApplyTelemetry(Telemetry t)
+    {
         // ---- CPU tile ----
         CpuName.Text = t.CpuName ?? "—";
         CpuGauge.Load = t.CpuLoadTotal ?? 0;
@@ -111,10 +164,6 @@ public partial class DashboardView : UserControl
         GpuClock.Text = Mhz(t.GpuClockMhz);
         GpuPower.Text = Watts(t.GpuPowerW);
         GpuHotSpot.Text = t.GpuHotSpotC is double hs ? $"{hs:0}°" : "—";
-
-        // ---- 60 s trend: feed the same 1 Hz sample to the per-processor charts ----
-        CpuTrend.PushSample(t.CpuLoadTotal, t.CpuTempC);
-        GpuTrend.PushSample(t.GpuLoad, t.GpuTempC);
 
         // ---- Memory: RAM / Committed / VRAM ----
         SetCapacity(RamBar, RamPct, RamText, t.RamLoad, t.RamUsedGb, t.RamTotalGb, "GB");

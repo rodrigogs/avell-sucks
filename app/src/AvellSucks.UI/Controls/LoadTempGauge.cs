@@ -78,6 +78,9 @@ public sealed class LoadTempGauge : FrameworkElement
         _stack.Children.Add(_sub);
         _stack.Children.Add(_tiny);
         _children = new VisualCollection(this) { _stack };
+        // The readout carries localized suffixes; refresh them on a live language
+        // change (previously the per-frame OnRender call picked that up).
+        Loc.OnCultureChanged(() => UpdateContent(new Size(ActualWidth, ActualHeight)));
     }
 
     protected override int VisualChildrenCount => _children.Count;
@@ -124,7 +127,11 @@ public sealed class LoadTempGauge : FrameworkElement
             var color = Thermal.ColorFor(band);
             _big.Text = $"{t:0}°";
             _big.FontSize = s * 0.27;
-            _big.Foreground = new SolidColorBrush(color);
+            // Cached frozen brush: a new SolidColorBrush per call made WPF treat the
+            // glowing text as changed on every animation frame, re-rasterizing the
+            // DropShadowEffect blur (software-rendered over RDP) ~13x per second.
+            var fg = BandBrush(color);
+            if (!ReferenceEquals(_big.Foreground, fg)) _big.Foreground = fg;
             _glow.Color = color;
             _glow.BlurRadius = Thermal.GlowBlur(t);
             _glow.Opacity = Thermal.GlowOpacity(t);
@@ -150,17 +157,48 @@ public sealed class LoadTempGauge : FrameworkElement
         {
             _big.Text = $"{RenderLoad:0}";
             _big.FontSize = s * 0.27;
-            _big.Foreground = Brand.Frozen(Color.FromRgb(0xF3, 0xEC, 0xFF));
+            if (!ReferenceEquals(_big.Foreground, NoTempBrush)) _big.Foreground = NoTempBrush;
             _glow.Color = Thermal.Cold;
             _glow.BlurRadius = 8;
             _glow.Opacity = 0.35;
-            _glow.BeginAnimation(DropShadowEffect.OpacityProperty, null);
+            if (_lastBand != NoTempMode) _glow.BeginAnimation(DropShadowEffect.OpacityProperty, null);
             _sub.Text = Loc.T("Gauge.LoadLabel");
             _sub.FontSize = s * 0.085;
             _tiny.Text = Loc.T("Gauge.TempNa");
             _tiny.FontSize = s * 0.06;
             _tiny.Visibility = Visibility.Visible;
+            _lastBand = NoTempMode;
+        }
+    }
+
+    // Sentinel for "no-temperature mode already applied" (distinct from the -1
+    // "nothing applied yet" state, so the first no-temp update still clears the pulse).
+    private const ThermalBand NoTempMode = (ThermalBand)(-2);
+
+    private static readonly Brush NoTempBrush = Brand.Frozen(Color.FromRgb(0xF3, 0xEC, 0xFF));
+    private static readonly System.Collections.Generic.Dictionary<Color, Brush> s_bandBrushes = new();
+    private static Brush BandBrush(Color c)
+    {
+        if (!s_bandBrushes.TryGetValue(c, out var b))
+            s_bandBrushes[c] = b = Brand.Frozen(c);
+        return b;
+    }
+
+    /// <summary>
+    /// Called by the dashboard when the window leaves/returns to the screen. Off
+    /// screen, the Critical pulse (a Forever clock) is stopped; on return the
+    /// content is re-applied so the pulse re-arms even if TempC did not change.
+    /// </summary>
+    public void SetOnScreen(bool on)
+    {
+        if (!on)
+        {
+            _glow.BeginAnimation(DropShadowEffect.OpacityProperty, null);
             _lastBand = (ThermalBand)(-1);
+        }
+        else
+        {
+            UpdateContent(new Size(ActualWidth, ActualHeight));
         }
     }
 
@@ -205,8 +243,9 @@ public sealed class LoadTempGauge : FrameworkElement
         if (load > 0.001)
             DrawArc(dc, center, radius, StartAngle, SweepAngle * load, _arcPen);
 
-        // Keep the hosted readout in sync each render (RenderLoad animates).
-        UpdateContent(new Size(w, h));
+        // No UpdateContent here: RenderLoad/TempC/Kind changes already call it via
+        // OnContentChanged and ArrangeOverride covers size changes. Calling it from
+        // OnRender re-dirtied the glowing text on every frame.
     }
 
     private static void DrawArc(DrawingContext dc, Point c, double r, double startDeg, double sweepDeg, Pen pen)

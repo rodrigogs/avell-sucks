@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Windows.Threading;
 
 namespace AvellSucks.UI.Hardware;
@@ -19,8 +21,33 @@ public sealed class SensorPump : IDisposable
     private bool _disposed;
     private bool _sampling; // reentrancy guard for the off-thread sample
 
+    // Subscribers (UI thread only). The timer runs only while someone listens:
+    // on tabs that show no telemetry (RGB, Performance, Devices, About, Settings)
+    // the 1 Hz ring-0/NVIDIA poll used to keep running with nobody reading it.
+    // A set, so a repeated Loaded without Unloaded can't double-subscribe.
+    private readonly HashSet<Action<Telemetry?>> _subscribers = new();
+
     /// <summary>Fires on the UI thread every second with a fresh snapshot, or null if unavailable.</summary>
-    public event Action<Telemetry?>? Tick;
+    public event Action<Telemetry?>? Tick
+    {
+        add { if (value is not null) _subscribers.Add(value); }
+        remove
+        {
+            if (value is null) return;
+            _subscribers.Remove(value);
+            // Last listener gone: stop polling. The monitor stays open so the next
+            // Start() (from a view's Loaded) resumes instantly with a fresh sample.
+            if (_subscribers.Count == 0) _timer.Stop();
+        }
+    }
+
+    private bool ShouldRun => !_disposed && _subscribers.Count > 0;
+
+    private void RaiseTick(Telemetry? t)
+    {
+        if (_subscribers.Count == 0) return;
+        foreach (var h in _subscribers.ToArray()) h(t);
+    }
 
     /// <summary>True once the sensor backend opened successfully. Only meaningful after <see cref="Start"/>.</summary>
     public bool SensorsAvailable => _monitor is not null;
@@ -60,6 +87,7 @@ public sealed class SensorPump : IDisposable
                 {
                     if (_disposed) { m?.Dispose(); return; }
                     _monitor = m;
+                    if (!ShouldRun) return; // view left before the open finished
                     if (!_timer.IsEnabled) _timer.Start();
                     Emit();
                 });
@@ -67,6 +95,7 @@ public sealed class SensorPump : IDisposable
             return;
         }
 
+        if (!ShouldRun) return;
         if (!_timer.IsEnabled) _timer.Start();
         Emit();
     }
@@ -81,7 +110,7 @@ public sealed class SensorPump : IDisposable
     private void Emit()
     {
         var monitor = _monitor;
-        if (monitor is null) { Tick?.Invoke(null); return; }
+        if (monitor is null) { RaiseTick(null); return; }
         if (_sampling) return; // previous sample still running; skip this tick
         _sampling = true;
 
@@ -94,7 +123,7 @@ public sealed class SensorPump : IDisposable
             {
                 _sampling = false;
                 if (_disposed) return;
-                Tick?.Invoke(t);
+                RaiseTick(t);
             });
         });
     }

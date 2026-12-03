@@ -37,13 +37,20 @@ public sealed class TrendChart : FrameworkElement
     private readonly List<double?> _temp = new();
 
     /// <summary>Append one sample per series to the 60 s window and repaint.</summary>
-    public void PushSample(double? loadPct, double? tempC)
+    public void PushSample(double? loadPct, double? tempC) => PushSample(loadPct, tempC, invalidate: true);
+
+    /// <summary>
+    /// Append one sample; with <paramref name="invalidate"/> false the history is
+    /// kept but no repaint is queued (window off screen — the dashboard invalidates
+    /// once when it comes back, so the chart shows the full 60 s unchanged).
+    /// </summary>
+    public void PushSample(double? loadPct, double? tempC, bool invalidate)
     {
         _load.Add(loadPct);
         _temp.Add(tempC);
         if (_load.Count > HistCapacity) _load.RemoveRange(0, _load.Count - HistCapacity);
         if (_temp.Count > HistCapacity) _temp.RemoveRange(0, _temp.Count - HistCapacity);
-        InvalidateVisual();
+        if (invalidate) InvalidateVisual();
     }
 
     private Color IdentityColor => Kind == ThermalKind.Gpu ? Brand.Cyan : Brand.Magenta;
